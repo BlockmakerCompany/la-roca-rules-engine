@@ -16,6 +16,7 @@ section .text
     ; External Utilities from the Engine and Compiler layers
     extern var_map, hash_name, parse_and_store_value, eval_error
     extern log_internal_str
+    extern concrete_shm_enabled, shm_resolve
 
 ; -----------------------------------------------------------------------------
 ; Function: skip_spaces
@@ -115,6 +116,50 @@ get_operand:
     call hash_name          ; RAX=hash, RCX=len, RDX=name_start, RDI at delimiter
     test rcx, rcx
     jz .var_error           ; Empty variable name
+
+    ; Concrete SHM DSL accessors: shm_i64(b,s), shm_f64(b,s), shm_str(b)
+    cmp byte [concrete_shm_enabled], 0
+    je .lookup
+    cmp rcx, 7
+    jne .lookup
+    cmp dword [rdx], 'shm_'
+    jne .lookup
+
+    mov r8, 1
+    cmp byte [rdx + 4], 'i'
+    je .shm_suffix
+    mov r8, 2
+    cmp byte [rdx + 4], 'f'
+    je .shm_suffix
+    mov r8, 3
+    cmp byte [rdx + 4], 's'
+    jne .lookup
+    cmp byte [rdx + 5], 't'
+    jne .lookup
+    cmp byte [rdx + 6], 'r'
+    jne .lookup
+    jmp .shm_call
+.shm_suffix:
+    cmp byte [rdx + 5], '6'
+    jne .lookup
+    cmp byte [rdx + 6], '4'
+    jne .lookup
+.shm_call:
+    mov rdx, r8
+.shm_sp:
+    cmp byte [rdi], ' '
+    jne .shm_par
+    inc rdi
+    jmp .shm_sp
+.shm_par:
+    cmp byte [rdi], '('
+    jne .var_error
+    call shm_resolve        ; RAX = 1 float, 2 string, 3 error
+    cmp rax, 3
+    je .var_error
+    jmp .exit
+
+.lookup:
     call lookup_var         ; RDX = slot pointer, or 0
     test rdx, rdx
     jz .var_error

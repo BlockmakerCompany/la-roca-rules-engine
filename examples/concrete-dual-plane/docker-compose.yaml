@@ -1,0 +1,39 @@
+# Dual-plane example stack: HTTP + Concrete SHM mailbox.
+# The shared slab lives in tmpfs (/dev/shm) and is visible to every service.
+services:
+  rules-engine:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: blockmaker/la-roca-rules-engine:latest
+    environment:
+      - CONCRETE_SHM=/dev/shm/concrete.data
+      - CONCRETE_REQ_BLOCK=62
+      - CONCRETE_RESP_BLOCK=63
+      - RULES_SHM_PORT=8082
+    ports:
+      - "8080:8080"          # HTTP plane
+      - "8082:8082/udp"      # SHM doorbell
+    tmpfs:
+      - /dev/shm:size=1m     # shared with the clients below
+
+  shm-client-go:
+    image: golang:latest
+    depends_on:
+      - rules-engine
+    working_dir: /src/examples/concrete-dual-plane
+    volumes:
+      - ../..:/src
+    tmpfs:
+      - /dev/shm:size=1m
+    command: >
+      sh -c "truncate -s 4096 /dev/shm/concrete.data || true;
+             sleep 2;
+             go run client.go -rule 'x=8,y=2\nx>y'"
+
+  http-client:
+    image: curlimages/curl:latest
+    depends_on:
+      - rules-engine
+    entrypoint: >
+      sh -c "sleep 2; curl -s -X POST --data-binary '7>2' http://rules-engine:8080/v1/eval; echo"

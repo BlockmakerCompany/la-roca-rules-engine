@@ -207,18 +207,38 @@ make clean && make
 
 ## 📡 API Reference
 
-The engine listens on port `8080`. Decision results are returned in `< 1ms` with standard HTTP status codes.
+The engine listens on port `8080` (override with `PORT`). Decision results are returned with standard HTTP status codes.
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/live` | `GET` | Liveness probe. Returns `200 OK`. |
-| `/ready` | `GET` | Readiness probe. Returns `200 OK`. |
-| `/eval` | `POST` | Primary evaluation endpoint. Returns `True`, `False`, or `Error`. |
+| `/live` | `GET` | Liveness probe. Returns `200 Alive` while the process runs. |
+| `/ready` | `GET` | Readiness probe. `200 Ready`, or `503 Draining` after `SIGTERM`/`SIGINT`. |
+| `/eval` | `POST` | Primary evaluation endpoint. Returns `{"result":true\|false}` or `400 Error`. |
+| `/v1/eval` | `POST` | Versioned alias of `/eval` (identical semantics). |
+| `/metrics` | `GET` | Prometheus/OpenMetrics text exposition (counters, gauge, latency histogram). |
+
+HTTP/1.1 keep-alive and pipelining are supported; the server also enforces
+`SO_RCVTIMEO`/`SO_SNDTIMEO`, header (`431`) and body (`413`) limits, and rejects
+connections beyond the ceiling with a deterministic `503`.
+
+### 🌐 Configuration (environment)
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `PORT` | `8080` | HTTP listening port. |
+| `LOG_LEVEL` | unset | `trace` (or `error`) enables the legacy debug traces. |
+| `MAX_CONNECTIONS` | `128` | epoll connection ceiling (overflow gets `503`). |
+| `RULES_WORKERS` | `1` | Engine processes sharing the port via `SO_REUSEPORT`. |
+| `CONCRETE_SHM` | unset | Enables the Concrete plane: slab path, or `1` for `/dev/shm/concrete.data`. |
+| `CONCRETE_REQ_BLOCK` / `CONCRETE_RESP_BLOCK` | `62` / `63` | Mailbox block pair (`1..63`, distinct, `0` forbidden). |
+| `RULES_SHM_PORT` | `8082` | UDP doorbell port. |
+| `CONCRETE_MAILBOX` | `1` | `0` maps the slab read-only (context accessors only). |
+| `CONCRETE_WAKE_PORT` | unset | Opt-in mesh relay: raise the dirty bit and poke this UDP port. |
+| `CONCRETE_VERDICT_BLOCK` | response block | Block whose dirty bit is raised on relay. |
 
 ### 🧮 Supported Operators
 
 The engine features a dynamic Type Dispatcher that automatically routes operations to the hardware SSE2 ALU (for numbers), the Zero-Copy Memory ALU (for strings), or the Zero-Allocation Stack (for complex boolean logic).
-
 | Operator | Name | Supported Types | Example |
 | :---: | :--- | :--- | :--- |
 | `+` | Addition | `Float64` | `5 + 5` |
@@ -236,6 +256,30 @@ The engine features a dynamic Type Dispatcher that automatically routes operatio
 | `( )` | Grouping | `Expression` | `(age > 18)` |
 | `AND` | Logical AND | `Boolean` | `x > 1 AND y < 5` |
 | `OR`  | Logical OR  | `Boolean` | `role = "A" OR role = "B"` |
+| `shm_i64(b, s)` | Block scalar as Int64 | `Concrete` -> `Float64` | `shm_i64(7, 2) > 1000` |
+| `shm_f64(b, s)` | Block scalar as Float64 | `Concrete` -> `Float64` | `shm_f64(7, 0) > 0.5` |
+| `shm_str(b)` | Block string (tear-safe) | `Concrete` -> `String` | `shm_str(9) = "admin"` |
+| `@shm:<b>` | Live rule stored in block | `Concrete` -> `Rule` | `@shm:12` |
+
+### 🔀 Dual Plane: Concrete SHM (optional)
+
+When `CONCRETE_SHM` is set, the engine maps Concrete's 4096-byte POSIX slab
+(`MAP_SHARED`) next to the HTTP plane, on the same `epoll` loop:
+
+- **Context accessors** (`shm_i64`, `shm_f64`, `shm_str`) read mesh-replicated
+  state directly from blocks `1..63`. Block `0` (Concrete metadata) is rejected.
+  `shm_str` uses a stabilized double read (`movdqu` + `lfence` + `pcmpeqb`
+  retry) so a concurrent `rep movsb` writer cannot produce a torn string.
+- **Live rules** (`@shm:<block>`) evaluate a rule stored in a block; a mesh
+  update changes the verdict on the next request with no restart.
+- **SHM Query Mailbox**: co-located services submit queries in a request block,
+  ring a 1-byte UDP doorbell, and read the verdict from the response block
+  (see `examples/concrete-dual-plane/README.md` for the wire layout).
+- **Opt-in mesh relay** (`CONCRETE_WAKE_PORT`): writing a verdict sets the
+  `OFFSET_DIRTY` bit with `lock bts` and sends a non-blocking wake datagram.
+
+Without `CONCRETE_SHM`, the engine is byte-for-byte the standalone HTTP server:
+no `mmap`, no extra descriptors.
 
 ### Example Decision Requests
 
@@ -373,17 +417,40 @@ Reliability in a decision engine is non-negotiable. La Roca includes a multi-lay
 ### 1. High-Precision Test Suite
 We test boundary conditions where high-level languages often fail:
 ```bash
-# Execute End-to-End Precision Tests
+# Execute End-to-End Precision Tests (Docker)
 ./tests/test.sh
+
+# ...or directly against a locally built binary
+LOCAL=1 ./tests/test.sh
 ```
 * **Negative Floats:** `-10.5 < 0` (Validated).
 * **Precision Boundaries:** `0.001 = 0` (False) vs `0 = 0` (True).
-* **Descriptive Variables:** Full string name resolution via DJB2.
+* **Descriptive Variables:** Full string name resolution via FNV-1a open addressing.
 
-### 2. Concurrency Benchmark
-To measure the raw throughput of the **Zero-LibC** architecture, we use a Go-based stress tester.
+### 2. Dual-Plane E2E Suite
+Validates standalone REST, the Concrete SHM mailbox (Go/C/ASM clients), hybrid
+HTTP+SHM load, the `@shm` live rules, the `OFFSET_DIRTY` relay and the < 2 MiB
+RSS budget:
+```bash
+./tests/e2e_concrete.sh
+```
+
+### 3. Continuous Fuzzing
+Truncated frames, null bytes, oversized payloads, pathological nesting and
+random mutations against the HTTP parser, lexer, context mapper and SHM frame
+reader; fails on crashes, hangs or RSS growth:
+```bash
+python3 tests/fuzz.py --iterations 2000
+python3 tests/fuzz.py --iterations 500 --shm
+```
+
+### 4. Concurrency & Performance Gate
+To measure the raw throughput of the **Zero-LibC** architecture, we use a Go-based stress tester:
 ```bash
 go run tests/bench.go map-and
+
+# Regression gate against tests/bench_baseline.txt
+./tests/bench_gate.sh
 ```
 
 ---
@@ -392,13 +459,19 @@ go run tests/bench.go map-and
 
 - [x] Epoll TCP Server & Zero-allocation HTTP Router.
 - [x] SSE2 Hardware-level Float64 evaluation.
-- [x] DJB2 / FNV-1a Descriptive variable Hashing (O(1)).
+- [x] FNV-1a Descriptive variable Hashing (O(1), open addressing with name verification).
 - [x] Fail-Fast (AND) and Succeed-Fast (OR) strategies.
 - [x] **String Comparison (`user_role = "admin"`)** using native ALU routing.
 - [x] **Boolean Logic Grouping:** Parentheses support for complex nesting and precedence.
 - [x] **JIT Compilation & VM:** Compiling rules into 16-byte aligned bytecode with a hybrid fallback mechanism.
-- [x] **Plan Caching:** O(1) RAM lookup and disk persistence (`.cache/`) for instantaneous bytecode retrieval.
-- [ ] **Multi-Core Scaling:** Implementing a thread pool/worker system to scale the Epoll event loop across all available CPU cores.
+- [ ] **Plan Caching:** RAM lookup and disk persistence exist, but the cache is disabled until the VM emits complete plans with runtime variable resolution (see `docs/INTERNAL_ROADMAP.md`).
+- [x] **HTTP/1.1 Keep-Alive, pipelining, socket timeouts and `503` backpressure.**
+- [x] **Day-2 lifecycle:** `SIGTERM` graceful drain, `/ready` 503, `SIGHUP` cache flush.
+- [x] **Zero-overhead observability:** `/metrics` (Prometheus text) and structured JSON error logs with `traceparent` correlation.
+- [x] **Multi-core scaling:** `SO_REUSEPORT` lets N engine instances share the same port (run one per core/replica).
+- [x] **API versioning (`/v1/eval`), OpenAPI 3.1 contract and verifiable releases** (SHA-256 checksums + Cosign-signed image digests).
+- [x] **Continuous fuzzing and performance regression gate** in CI.
+- [x] **Concrete dual plane:** SHM context accessors, live rules `@shm:<block>`, SHM Query Mailbox + UDP doorbell, opt-in mesh relay, polyglot clients and dual-plane E2E.
 - [ ] **Zero-Allocation JSON Parsing:** Supporting standard JSON payloads for context variables without triggering dynamic memory allocation.
 - [ ] **Native Regex ALU:** Lightweight, hardware-accelerated regular expression matching for string context validation.
 

@@ -20,6 +20,11 @@ To ensure deterministic results, the benchmarks were conducted on bare-metal har
 **Status:** ✅ SUCCESS | **ID:** `STRESS-01-JIT`  
 **Objective:** Measure the peak performance of the JIT-compiled bytecode on a single throttled CPU core.
 
+> **Note (v1.2.0):** The JIT plan cache is currently disabled as a correctness
+> stopgap (see `docs/INTERNAL_ROADMAP.md`, BUG-2/BUG-8). Every rule is now
+> interpreted fresh; the numbers below are historical and the current
+> interpreter-only numbers are in Execution 05.
+
 ### 🏗️ Infrastructure Profile
 | Component | Configuration | Engineering Context |
 | :--- | :--- | :--- |
@@ -88,6 +93,44 @@ In **La Roca**, the engine finishes processing a batch of epoll events so quickl
 > **The BlockMaker Verdict:** > To unleash the 112k RPS potential, **La Roca** should be deployed on "Uncaged" bare metal or with `CPU Manager` policy set to `static` in Kubernetes to avoid context-switching and throttling "taxes."
 
 ---
+
+## 🔀 Execution 05: Dual-Plane Comparison - HTTP Keep-Alive vs Concrete SHM Mailbox (v1.2.0)
+**Status:** ✅ MEASURED | **ID:** `STRESS-05-DUAL`  
+**Objective:** Compare the two ingress transports of the same engine instance on
+the same hardware: HTTP/1.1 keep-alive versus the native Concrete SHM mailbox
+(request/response blocks + 1-byte UDP doorbell).
+
+### 🖥️ Measurement Environment (reproducible)
+
+| Component | Specification |
+| :--- | :--- |
+| **Host** | Ubuntu 26.04 LTS, x86_64 (dev machine) |
+| **Runtime** | Zero-libc static binary, single process |
+| **HTTP load** | `tests/bench.go`, 100 keep-alive connections, 3 s |
+| **SHM load** | `examples/concrete-dual-plane/client.go -bench`, 200k queries |
+| **Rule** | `simple`: `7>2` (mailbox inline mode) |
+
+### 📊 Results
+
+| Transport | Throughput | p50 | p99 | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **HTTP keep-alive** | **101,184 req/s** | ~1.0 ms | ~2.1 ms | 100 concurrent connections (queueing included) |
+| **SHM mailbox** | **175,556 req/s** | 5.2 µs | 8.5 µs | Single spinning client, per-query IPC latency |
+
+Other HTTP workloads measured in the same run: probe 88,495 RPS, map-and
+92,265 RPS, math 88,611 RPS, hierarchical 66,493 RPS (all with 0 errors).
+
+> **Analysis:** The SHM plane removes the TCP stack, the HTTP framing and the
+> response serialization from the path: the verdict is a single 8-byte store in
+> cache-coherent memory, and the doorbell is one 1-byte datagram. The HTTP plane
+> still wins on aggregate throughput under 100 concurrent clients because it
+> amortizes the kernel wake-up across many sockets, while the mailbox is a
+> single-client channel by design (one request/response block pair).
+>
+> The mailbox p50 of 5.2 µs is dominated by the doorbell round trip
+> (`sendto` + `epoll_wake` + scheduler). It is sub-10 µs IPC, not sub-microsecond;
+> a busy-poll drain mode would remove the wake-up cost at the price of a
+> dedicated core.
 
 ## 🏁 Final Technical Conclusion
 

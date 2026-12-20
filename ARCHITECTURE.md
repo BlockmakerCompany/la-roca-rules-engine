@@ -192,15 +192,89 @@ graph TD
 
 ---
 
-## 5. Future Horizons: The BlockMaker Roadmap
+## 5. Production Hardening & The Concrete Dual Plane (v1.2.0)
+
+### 5.1 One epoll loop, two ingress transports
+
+The event loop owns a single `epoll` instance. Registered descriptors: the
+listening TCP socket, every keep-alive client socket, the signal-driven control
+path, and (when enabled) the Concrete UDP doorbell. The HTTP plane and the SHM
+plane share the same `var_map`, VM stack, FNV-1a plan cache and SSE2 ALU, so a
+rule evaluated through either transport produces the identical verdict.
+
+```mermaid
+graph LR
+    subgraph Clients
+        H[Remote clients<br/>HTTP keep-alive]
+        S[Co-located services<br/>SHM mailbox]
+    end
+    H -->|TCP :8080| E
+    S -->|UDP doorbell :8082| E
+    subgraph E[La Roca - single epoll loop]
+        P[HTTP framer<br/>keep-alive / limits] --> R[Router]
+        M[Mailbox reader<br/>req/resp blocks] --> R
+        R --> L[Lexer + logic stack]
+        L --> A[SSE2 ALU]
+        C[(Shared plan cache)] --- L
+        V[(var_map)] --- L
+    end
+    E -->|HTTP response| H
+    E -->|SHM response block| S
+    X[(/dev/shm/concrete.data<br/>blocks 1..63)] --> M
+    X --> L
+```
+
+### 5.2 Connection lifecycle
+
+* **Framing:** accumulate into a per-connection 8 KiB buffer until `\r\n\r\n`
+  plus the declared `Content-Length`; leftover bytes are shifted down and
+  re-framed, which gives HTTP pipelining for free.
+* **Protection:** `TCP_NODELAY`, `SO_RCVTIMEO`/`SO_SNDTIMEO` (5 s), idle
+  eviction, header limit 4 KiB (`431`), body limit 4 KiB (`413`).
+* **Backpressure:** the accept path checks the active-connection ceiling and
+  answers `503` immediately instead of queueing.
+* **Lifecycle:** `SIGTERM`/`SIGINT` set a draining flag; `/ready` flips to
+  `503 Draining`; idle keep-alive sockets close, in-flight requests finish, and
+  the process exits after the drain window. `SIGHUP` flushes the plan cache.
+
+### 5.3 Observability without a runtime
+
+Counters live in `.bss` and are plain `inc qword` (single writer, no locks). The
+latency histogram is measured with `rdtsc` calibrated against
+`CLOCK_MONOTONIC` once at boot, so the hot path costs no syscall. `/metrics`
+renders the Prometheus text format on demand. Lifecycle and error events are
+fixed-template JSON lines written to `stderr`, optionally carrying the raw W3C
+`traceparent` of the offending request.
+
+### 5.4 Concrete SHM semantics
+
+* The 4096-byte slab is `mmap`ed `MAP_SHARED`; `PROT_READ` when only context is
+  consumed, `PROT_READ|PROT_WRITE` for the mailbox/relay.
+* Block `0` is Concrete's metadata (`OFFSET_DIRTY` at byte 8) and is never
+  exposed to expressions; blocks `1..63` are addressable.
+* Aligned 8-byte scalars are single hardware-atomic loads. 64-byte strings are
+  read twice with `lfence` in between and compared (`pcmpeqb`), retrying while
+  a concurrent writer is in flight.
+* The mailbox protocol is a cache-line pair: the caller writes the payload and
+  publishes `req_id` last; the engine publishes the payload and echoes
+  `resp_id` last. x86-64's TSO gives both sides the release/acquire ordering
+  without fences.
+* The relay is opt-in: `lock bts` raises `(1 << block)` in `OFFSET_DIRTY` and a
+  non-blocking 1-byte datagram wakes Concrete, which replicates it over the
+  mesh.
+
+---
+
+## 6. Future Horizons: The BlockMaker Roadmap
 
 La Roca is designed to be the bedrock of a new generation of hyper-efficient infrastructure. Our roadmap for 2026 focuses on expanding hardware-level capabilities while maintaining our strictly minimal footprint.
 
-* **🔒 Multi-Core Scaling (Q2 2026):** Implementing a thread-per-core affinity model to scale the `epoll` event loop across all available CPU cores, targeting millions of RPS.
+* **🔒 Multi-Core Scaling:** `SO_REUSEPORT` (shipped in v1.2.0) already lets N engine processes share a port with kernel-level distribution; a future thread-per-core affinity model targets millions of RPS.
 * **🌍 Aarch64 Porting:** Bringing La Roca’s sub-20KB efficiency to ARM64 architectures, targeting Apple Silicon and high-density AWS Graviton instances.
 * **⚡ AVX-512 Parallel Evaluation:** Leveraging ultra-wide registers to perform SIMD-accelerated pattern matching and numerical comparisons across multiple rule branches simultaneously.
 * **📡 io_uring Migration:** Transitioning from standard synchronous syscalls to Linux `io_uring` for true asynchronous, zero-copy I/O, further reducing context-switch penalties.
-* **📊 Assembly-Native Metrics:** A built-in Prometheus-compatible exporter written in pure Assembly to provide real-time observability without a high-level runtime.
+* **📊 Assembly-Native Metrics:** shipped in v1.2.0 as the zero-runtime
+  `/metrics` exporter; future work adds per-worker aggregation.
 
 ---
 

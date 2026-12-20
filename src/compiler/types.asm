@@ -7,6 +7,7 @@
 extern log_level
 extern operand_error
 extern get_now_unix
+extern concrete_shm_enabled, shm_resolve
 
 section .data
     align 16                    ; Force alignment for floating point constants
@@ -67,6 +68,49 @@ parse_and_store_value:
     jmp .skip_leading_spaces
 
 .check_reserved:
+    ; Concrete SHM accessors as context values: key=shm_f64(block, slot)
+    cmp byte [concrete_shm_enabled], 0
+    je .check_now
+    cmp dword [rdi], 'shm_'
+    jne .check_now
+    mov rdx, 1
+    cmp byte [rdi + 4], 'i'
+    je .shm_paren
+    mov rdx, 2
+    cmp byte [rdi + 4], 'f'
+    je .shm_paren
+    mov rdx, 3
+    cmp byte [rdi + 4], 's'
+    jne .check_now
+    cmp byte [rdi + 5], 't'
+    jne .check_now
+    cmp byte [rdi + 6], 'r'
+    jne .check_now
+.shm_paren:
+    add rdi, 7
+.shm_sp:
+    cmp byte [rdi], ' '
+    jne .shm_call
+    inc rdi
+    jmp .shm_sp
+.shm_call:
+    cmp byte [rdi], '('
+    jne .check_now
+    push r9
+    call shm_resolve
+    pop r9
+    cmp rax, 3
+    je .done
+    mov [r9], rax
+    cmp rax, 1
+    je .shm_float
+    mov [r9 + 8], r12
+    jmp .skip_trailing_spaces
+.shm_float:
+    movsd [r9 + 8], xmm0
+    jmp .skip_trailing_spaces
+
+.check_now:
     cmp byte [rdi], 'N'
     jne .check_string
 

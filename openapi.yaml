@@ -1,13 +1,14 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: La Roca Rules Engine
   description: >
-    An ultra-lightweight, lightning-fast rules engine written entirely in x86-64 Assembly.
-    It features a built-in Hierarchical Expression Evaluator (Shunting-Yard) allowing for complex 
-    parentheses grouping and inline boolean logic. It operates with O(1) memory lookup for context 
-    variables, SSE2 hardware acceleration for Float64 math and arithmetic, Zero-Copy memory mutation 
-    for Strings, and absolute whitespace tolerance—all while maintaining ~80k+ RPS.
-  version: 1.1.0
+    An ultra-lightweight rules engine written entirely in x86-64 Assembly.
+    It features a hierarchical expression evaluator (shunting-yard) with
+    parentheses grouping and inline boolean logic, O(1) context variable
+    lookup, SSE2 Float64 math, zero-copy string handling and whitespace
+    tolerance. The HTTP plane (this document) can run in parallel with an
+    optional Concrete SHM mailbox transport on the same process.
+  version: 1.2.0
   contact:
     name: Blockmaker
     url: https://github.com/BlockmakerCompany
@@ -18,8 +19,9 @@ servers:
 paths:
   /live:
     get:
-      summary: Liveness Probe
-      description: Checks if the engine process is up and running.
+      summary: Liveness probe
+      description: Checks that the engine process is up and running.
+      operationId: getLive
       responses:
         '200':
           description: Process is alive.
@@ -27,12 +29,15 @@ paths:
             text/plain:
               schema:
                 type: string
-                example: Alive
+                examples: [Alive]
 
   /ready:
     get:
-      summary: Readiness Probe
-      description: Checks if the engine is ready to accept evaluation requests.
+      summary: Readiness probe
+      description: >
+        Returns 200 when the engine is ready to accept evaluation requests.
+        Returns 503 as soon as a SIGTERM/SIGINT starts the graceful drain.
+      operationId: getReady
       responses:
         '200':
           description: Engine is ready.
@@ -40,33 +45,69 @@ paths:
             text/plain:
               schema:
                 type: string
-                example: Ready
+                examples: [Ready]
+        '503':
+          description: Engine is draining after a shutdown signal.
+          content:
+            text/plain:
+              schema:
+                type: string
+                examples: [Draining]
+
+  /metrics:
+    get:
+      summary: Prometheus/OpenMetrics text exposition
+      description: >
+        Lock-free counters (HTTP requests, 4xx/5xx errors, active connections,
+        SHM requests, JIT cache hits) and a coarse evaluation latency histogram.
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Metrics in the Prometheus text exposition format.
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /eval:
     post:
-      summary: Evaluate Logical Rules
+      summary: Evaluate logical rules
       description: >
         Evaluates one or multiple logical rules against an optional context map.
-        The engine features a Hardware-Level Type Dispatcher for Float64 and Strings, 
-        an SSE2 Math ALU for arithmetic operations, and a Zero-Allocation Stack for hierarchical nested rules.
-        
-        **Payload Structure (Line by Line):**
-        1. **Mode (Optional):** `MODE=AND` (Fail-Fast, default) or `MODE=OR` (Succeed-Fast). Acts as the global strategy across multiple lines.
-        2. **Context Map (Optional):** Comma-separated key-value pairs (e.g., `x=7,role="admin"`). Whitespace around keys/values is safely ignored. If no map is provided but multiple rules are sent, leave an empty line `\n`.
-        3. **Rules:** One rule per line. You can use simple comparisons, complex nested groups, or mathematical formulas.
 
-        **Supported Operators & Logic:**
-        * `+` / `-` / `*` / `/` / `%` : Arithmetic Operations (Float64)
-        * `>` / `<` : Greater/Less Than (Float64)
-        * `=` : Strict Equality (Float64, String)
-        * `~` : Contains / Substring search (String)
-        * `^` : Equals Ignore Case (String)
-        * `#` : Length Unary Operator (String -> Float64) e.g., `#username > 5`
-        * `NOW` : Current Unix Timestamp injection (Float64)
-        * `(` / `)` : Hierarchical Grouping
-        * `AND` / `OR` : Inline Boolean Operators
-        
-        *Note: Standalone arithmetic results use Implicit Boolean Coercion (Non-Zero = True, Zero = False).*
+        **Payload structure (line by line):**
+
+        1. **Mode (optional):** `MODE=AND` (fail-fast, default) or `MODE=OR`
+           (succeed-fast). Acts as the global strategy across multiple lines.
+
+        2. **Context map (optional):** comma-separated key-value pairs
+           (e.g. `x=7,role="admin"`). Whitespace around keys/values is ignored.
+           If no map is provided but multiple rules are sent, leave an empty
+           line.
+
+        3. **Rules:** one rule per line. Simple comparisons, nested groups or
+           mathematical formulas are supported.
+
+        **Supported operators & logic:**
+
+        * `+` / `-` / `*` / `/` / `%` : arithmetic (Float64)
+        * `>` / `<` : greater/less than (Float64)
+        * `=` : strict equality (Float64, String)
+        * `~` : contains / substring search (String)
+        * `^` : equals ignore case (String)
+        * `#` : length unary operator (String -> Float64), e.g. `#username > 5`
+        * `NOW` : current Unix timestamp (Float64)
+        * `(` / `)` : hierarchical grouping
+        * `AND` / `OR` : inline boolean operators
+
+        When the Concrete SHM slab is mapped, expressions may also read
+        mesh-replicated state with `shm_i64(block, slot)`, `shm_f64(block, slot)`
+        and `shm_str(block)`, and a rule line may reference a live rule stored
+        in a block with `@shm:<block>` (blocks `1..63`).
+
+        *Note: standalone arithmetic results use implicit boolean coercion
+        (non-zero = true, zero = false).*
+      operationId: postEval
       requestBody:
         required: true
         content:
@@ -74,39 +115,44 @@ paths:
             schema:
               type: string
             examples:
-              Single Literal Rule:
+              Single literal rule:
                 summary: Direct evaluation without map or mode
                 value: |
                   7>2
-              Variables with AND Strategy:
-                summary: Map with variables and multiple rules (Fail-Fast)
+              Variables with AND strategy:
+                summary: Map with variables and multiple rules (fail-fast)
                 value: |
                   MODE=AND
                   x=8,y=2,z=5
                   x>y
                   z<x
                   y=2
-              Advanced String Operations:
-                summary: Zero-Copy String Evaluation & Length Operator
+              Advanced string operations:
+                summary: String evaluation and length operator
                 value: |
                   email="admin@blockmaker.net",country="US"
                   email ~ "blockmaker"
                   country ^ "us"
                   #email > 10
-              Arithmetic & Real-Time Evaluation:
+              Arithmetic and real-time evaluation:
                 summary: Inline math with SSE2 and time-based rules
                 value: |
                   price=100,tax=1.21,last_seen=172800
                   (price * tax) > 120
                   (NOW - last_seen) > 86400
                   5 + 5
-              Hierarchical Logic:
-                summary: Parentheses, inline AND/OR logic, and Whitespace Tolerance
+              Hierarchical logic:
+                summary: Parentheses, inline AND/OR, whitespace tolerance
                 value: |
                   MODE=OR
                     user_age = 25  ,  role = "editor"  ,  status = "active"
                   ( user_age > 18 AND role = "admin" )
                   ( status = "active" AND #role > 3 )
+              Concrete SHM context and live rule:
+                summary: Requires CONCRETE_SHM to be mapped
+                value: |
+                  shm_f64(7, 2) > 0.5
+                  @shm:12
       responses:
         '200':
           description: Successful evaluation.
@@ -114,18 +160,55 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [result]
                 properties:
                   result:
                     type: boolean
               examples:
-                True Result:
+                True result:
                   value: {"result":true}
-                False Result:
+                False result:
                   value: {"result":false}
         '400':
-          description: Bad Request / Syntax Error. Returned if operands are invalid, operator is unknown, Type Mismatch occurs, or unbalanced parentheses trigger a Panic Recovery (Stack Unwinding).
+          description: >
+            Bad Request / syntax error. Returned when operands are invalid, the
+            operator is unknown, a type mismatch occurs, or unbalanced
+            parentheses trigger panic recovery (stack unwinding).
           content:
             text/plain:
               schema:
                 type: string
-                example: Error
+                examples: [Error]
+        '413':
+          description: Request body exceeds the configured maximum.
+        '431':
+          description: Request headers exceed the configured maximum.
+
+  /v1/eval:
+    post:
+      summary: Evaluate logical rules (versioned alias)
+      description: Identical to `POST /eval`; kept for versioned clients.
+      operationId: postV1Eval
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+      responses:
+        '200':
+          description: Successful evaluation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result:
+                    type: boolean
+        '400':
+          description: Bad Request / syntax error.
+        '413':
+          description: Request body exceeds the configured maximum.
+        '431':
+          description: Request headers exceed the configured maximum.

@@ -1,67 +1,80 @@
 ; =============================================================================
-; Module: src/core/router.asm
-; Project: La Roca Rules Engine
-; Responsibility: Fast HTTP Routing using string comparison (repe cmpsb).
+; Module: src/net/router.asm
+; Responsibility: HTTP routing with strict method+path matching.
+;   GET  /live, /ready, /metrics
+;   POST /eval, /v1/eval
 ; =============================================================================
+
 extern handle_live
 extern handle_ready
 extern handle_eval
+extern handle_metrics
 
 section .data
-    path_live    db "/live "
-    len_p_live   equ $ - path_live
+    route_live    db "GET /live "
+    len_r_live    equ $ - route_live
 
-    path_ready   db "/ready "
-    len_p_ready  equ $ - path_ready
+    route_ready   db "GET /ready "
+    len_r_ready   equ $ - route_ready
 
-    path_eval    db "/eval "
-    len_p_eval   equ $ - path_eval
+    route_metrics db "GET /metrics "
+    len_r_metrics equ $ - route_metrics
 
-    ; Default 404 Response
-    msg_404      db "HTTP/1.1 404 Not Found", 0x0D, 0x0A, "Content-Length: 9", 0x0D, 0x0A, 0x0D, 0x0A, "Not Found"
-    len_404      equ $ - msg_404
+    route_eval    db "POST /eval "
+    len_r_eval    equ $ - route_eval
+
+    route_v1_eval db "POST /v1/eval "
+    len_r_v1_eval equ $ - route_v1_eval
+
+    msg_404       db "HTTP/1.1 404 Not Found", 0x0D, 0x0A, "Content-Length: 9", 0x0D, 0x0A, 0x0D, 0x0A, "Not Found"
+    len_404       equ $ - msg_404
 
 section .text
     global router_match
 
 ; -----------------------------------------------------------------------------
 ; Function: router_match
-; Responsibility: Inspects the HTTP request line and routes to the correct handler.
-; In: RDI = Pointer to the start of the HTTP network buffer.
-; Out: RSI = Pointer to response string, RDX = Response length.
+; In:  RDI = HTTP request buffer
+; Out: RSI = response pointer, RDX = response length
 ; -----------------------------------------------------------------------------
 router_match:
-    ; Receives the main buffer pointer in RDI
     cld
 
-    ; Check GET /live (skip "GET ", check from offset 4)
     push rdi
-    add rdi, 4
-    lea rsi, [path_live]
-    mov rcx, len_p_live
+    lea rsi, [route_live]
+    mov rcx, len_r_live
     repe cmpsb
     pop rdi
     je .go_live
 
-    ; Check GET /ready (skip "GET ", check from offset 4)
     push rdi
-    add rdi, 4
-    lea rsi, [path_ready]
-    mov rcx, len_p_ready
+    lea rsi, [route_ready]
+    mov rcx, len_r_ready
     repe cmpsb
     pop rdi
     je .go_ready
 
-    ; Check POST /eval (skip "POST ", check from offset 5)
     push rdi
-    add rdi, 5
-    lea rsi, [path_eval]
-    mov rcx, len_p_eval
+    lea rsi, [route_metrics]
+    mov rcx, len_r_metrics
+    repe cmpsb
+    pop rdi
+    je .go_metrics
+
+    push rdi
+    lea rsi, [route_v1_eval]
+    mov rcx, len_r_v1_eval
     repe cmpsb
     pop rdi
     je .go_eval
 
-    ; If no match, prepare 404 response
+    push rdi
+    lea rsi, [route_eval]
+    mov rcx, len_r_eval
+    repe cmpsb
+    pop rdi
+    je .go_eval
+
     lea rsi, [msg_404]
     mov rdx, len_404
     ret
@@ -69,11 +82,12 @@ router_match:
 .go_live:
     call handle_live
     ret
-
 .go_ready:
     call handle_ready
     ret
-
+.go_metrics:
+    call handle_metrics
+    ret
 .go_eval:
     call handle_eval
     ret

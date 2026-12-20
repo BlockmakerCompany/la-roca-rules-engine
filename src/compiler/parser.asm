@@ -18,8 +18,9 @@ section .text
     extern clear_var_map, build_var_map, hash_rules_64
     extern is_compiling, init_compilation, finalize_compilation
 
-    ; Externs from Engine layer (Execution)
+    ; Engine layer (Execution)
     extern cache_lookup, vm_execute, engine_eval_and, engine_eval_or, stack_reset
+    extern expand_shm_rules
 
 ; -----------------------------------------------------------------------------
 ; Function: parse_json_rule
@@ -35,21 +36,33 @@ parse_json_rule:
     call clear_var_map
     call stack_reset
 
-    ; 2. Locate the HTTP Body (\r\n\r\n)
-    mov rcx, 1024
-    mov al, 0x0D                    ; Look for Carriage Return
+    ; 2. Locate the HTTP Body (\r\n\r\n), bounded by the buffer end (NUL)
+    mov rcx, 8192
 .search_body:
-    repne scasb
-    test rcx, rcx
-    jz .local_eval_error            ; If no body found, abort
-
-    cmp byte [rdi], 0x0A            ; Line Feed?
-    jne .search_body
-    cmp byte [rdi+1], 0x0D          ; Second CR?
-    jne .search_body
-    cmp byte [rdi+2], 0x0A          ; Second LF?
-    jne .search_body
-    add rdi, 3                      ; RDI = Start of payload
+    mov al, [rdi]
+    test al, al
+    jz .local_eval_error            ; End of buffer without a body
+    cmp al, 0x0D
+    je .check_sep
+    inc rdi
+    dec rcx
+    jnz .search_body
+    jmp .local_eval_error
+.check_sep:
+    cmp byte [rdi+1], 0x0A
+    jne .next_char
+    cmp byte [rdi+2], 0x0D
+    jne .next_char
+    cmp byte [rdi+3], 0x0A
+    jne .next_char
+    add rdi, 4                      ; RDI = Start of payload
+    jmp .body_found
+.next_char:
+    inc rdi
+    dec rcx
+    jnz .search_body
+    jmp .local_eval_error
+.body_found:
 
     ; 3. Default Strategy: AND
     lea rax, [engine_eval_and]
@@ -91,6 +104,40 @@ parse_json_rule:
     jz .pop_and_rules
     cmp al, 0x0A
     je .pop_and_map
+
+    ; Quoted string: skip to the closing quote (may contain delimiters).
+    cmp al, '"'
+    jne .check_shm
+.skip_quote:
+    inc rdi
+    mov al, [rdi]
+    test al, al
+    jz .pop_and_rules
+    cmp al, 0x0A
+    je .pop_and_map
+    cmp al, '"'
+    jne .skip_quote
+    inc rdi
+    jmp .scan_loop
+
+    ; Concrete SHM accessor: shm_xxx(...) is a map value, not a group.
+.check_shm:
+    cmp al, 's'
+    jne .check_group
+    cmp dword [rdi], 'shm_'
+    jne .check_group
+.skip_shm:
+    inc rdi
+    cmp byte [rdi], ')'
+    je .shm_done
+    cmp byte [rdi], 0
+    jne .skip_shm
+    jmp .pop_and_rules
+.shm_done:
+    inc rdi
+    jmp .scan_loop
+
+.check_group:
     cmp al, '('
     je .pop_and_rules
     cmp al, '>'
@@ -134,9 +181,14 @@ parse_json_rule:
 .process_rules:
 .skip_empty_lines:
     cmp byte [rdi], 0x0A
-    jne .route_execution
+    jne .expand_shm
     inc rdi
     jmp .skip_empty_lines
+
+.expand_shm:
+    ; Inline "@shm:<block>" live rules (no-op in standalone mode).
+    call expand_shm_rules
+    mov rdi, rax
 
 .route_execution:
     ; --- JIT / CACHE LOGIC ---

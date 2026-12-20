@@ -1,58 +1,84 @@
 ; =============================================================================
 ; Module: src/main.asm
-; Responsibility: Bootstrapper and Environment configuration.
+; Responsibility: Bootstrapper. Parses the environment, optionally forks
+;   RULES_WORKERS independent workers (SO_REUSEPORT distributes the load) and
+;   starts the server in every process.
 ; =============================================================================
+
+extern config_parse
 extern server_start
-global log_level
+extern rules_workers
 
 section .bss
-    log_level resb 1
-
-section .data
-    log_env_key  db "LOG_LEVEL="
+    global child_pids
+    child_pids  resq 64
+    global child_count
+    child_count resq 1
 
 section .text
     global _start
+    global reap_children
 
 _start:
     cld
-    ; --- ENVIRONMENT PARSING ---
-    ; Get argc from the stack to calculate the position of the environment variables
-    mov r8, [rsp]
-    lea r9, [rsp + 16 + r8*8]
-env_loop:
-    mov rsi, [r9]
-    test rsi, rsi
-    jz env_done             ; End of environment variables reached
-    lea rdi, [log_env_key]
-    mov rcx, 10             ; Length of "LOG_LEVEL="
-    push rsi
-    repe cmpsb              ; Check if current variable starts with our key
-    pop rsi
-    jne next_env
+    ; argc at [rsp]; envp = rsp + 16 + argc * 8
+    mov rax, [rsp]
+    lea rdi, [rsp + 16 + rax * 8]
+    call config_parse
 
-    ; If match found, check the first letter of the value
-    mov al, [rsi + 10]
-    cmp al, 't'             ; 't' for trace
-    je set_trace
-    cmp al, 'e'             ; 'e' for error
-    je set_error
-    jmp next_env
-set_trace:
-    mov byte [log_level], 2
-    jmp env_done
-set_error:
-    mov byte [log_level], 1
-    jmp env_done
-next_env:
-    add r9, 8               ; Point to the next environment variable string
-    jmp env_loop
-env_done:
-
-    ; Hand over control to the Network Server
+    ; --- Optional multi-process workers ---
+    mov rcx, [rules_workers]
+    cmp rcx, 1
+    jbe .serve
+    dec rcx
+.fork:
+    push rcx
+    mov rax, 57                 ; sys_fork
+    syscall
+    test rax, rax
+    jz .child
+    ; Parent: record the worker pid
+    mov rcx, [child_count]
+    cmp rcx, 64
+    jae .skip_record
+    mov [child_pids + rcx * 8], rax
+    inc qword [child_count]
+.skip_record:
+    pop rcx
+    dec rcx
+    jnz .fork
+    jmp .serve
+.child:
+    pop rcx
+    mov qword [child_count], 0  ; a worker has no children of its own
+.serve:
     call server_start
 
-    ; Exit (Security fallback if the server ever stops)
     mov rax, 60
     xor rdi, rdi
     syscall
+
+; -----------------------------------------------------------------------------
+; Function: reap_children
+; Responsibility: Wait for every forked worker to exit before terminating the
+;                 supervising process (keeps the drain budget in a container).
+; -----------------------------------------------------------------------------
+reap_children:
+    cmp qword [child_count], 0
+    je .done
+.loop:
+    mov rax, 61                 ; sys_wait4
+    mov rdi, -1
+    xor rsi, rsi
+    xor rdx, rdx
+    xor r10, r10
+    syscall
+    cmp rax, -4                 ; EINTR
+    je .loop
+    cmp rax, -10                ; ECHILD
+    je .done
+    test rax, rax
+    js .done
+    jmp .loop
+.done:
+    ret

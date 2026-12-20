@@ -10,15 +10,31 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 # --- START SETUP ---
-echo "🧹 Cleaning previous state..."
-docker compose down -v > /dev/null 2>&1
+LOCAL="${LOCAL:-0}"
+ENGINE_LOG="$(mktemp /tmp/la-roca-engine.XXXXXX.log)"
+
+if [ "$LOCAL" = "1" ]; then
+    echo "🧹 Stopping previous local engine..."
+    pkill -f "bin/rules-engine" > /dev/null 2>&1
+    sleep 0.3
+else
+    echo "🧹 Cleaning previous state..."
+    docker compose down -v > /dev/null 2>&1
+fi
 
 echo "🧹 Cleaning up JIT artifacts..."
 rm -rf .cache/
 mkdir -p .cache/
 
-echo "🏗️  Starting ephemeral engine (Rules Engine E2E Mode)..."
-docker compose up -d --build rules-engine > /dev/null 2>&1
+if [ "$LOCAL" = "1" ]; then
+    echo "🏗️  Starting local engine (Rules Engine E2E Mode)..."
+    make > /dev/null 2>&1 || { echo "Build failed"; exit 1; }
+    ./bin/rules-engine > "$ENGINE_LOG" 2>&1 &
+    ENGINE_PID=$!
+else
+    echo "🏗️  Starting ephemeral engine (Rules Engine E2E Mode)..."
+    docker compose up -d --build rules-engine > /dev/null 2>&1
+fi
 echo "⏳ Waiting for the engine to boot..."
 sleep 2
 # --- END SETUP ---
@@ -29,12 +45,20 @@ echo "-----------------------------------------------------------------"
 
 # Helper function to print logs and exit on failure
 fail_and_exit() {
-    echo -e "${YELLOW}\n=== 🕵️‍♂️ DOCKER LOGS (rules-engine) ===${NC}"
-    docker compose logs rules-engine
-    echo -e "${YELLOW}=======================================${NC}\n"
+    if [ "$LOCAL" = "1" ]; then
+        echo -e "${YELLOW}\n=== 🕵️‍♂️ ENGINE LOG ===${NC}"
+        cat "$ENGINE_LOG"
+        echo -e "${YELLOW}======================${NC}\n"
+        echo "🧹 Stopping local engine..."
+        kill "$ENGINE_PID" > /dev/null 2>&1
+    else
+        echo -e "${YELLOW}\n=== 🕵️‍♂️ DOCKER LOGS (rules-engine) ===${NC}"
+        docker compose logs rules-engine
+        echo -e "${YELLOW}=======================================${NC}\n"
 
-    echo "🧹 Tearing down containers..."
-    docker compose down -v > /dev/null 2>&1
+        echo "🧹 Tearing down containers..."
+        docker compose down -v > /dev/null 2>&1
+    fi
     exit 1
 }
 
@@ -308,6 +332,12 @@ echo -e "${GREEN}✅ ALL TESTS PASSED SUCCESSFULLY!${NC}"
 echo "La Roca Rules Engine MVP is rock solid."
 
 # --- START TEARDOWN ---
-echo "🧹 Tearing down ephemeral containers..."
-docker compose down -v > /dev/null 2>&1
+if [ "$LOCAL" = "1" ]; then
+    echo "🧹 Stopping local engine..."
+    kill "$ENGINE_PID" > /dev/null 2>&1
+    rm -f "$ENGINE_LOG"
+else
+    echo "🧹 Tearing down ephemeral containers..."
+    docker compose down -v > /dev/null 2>&1
+fi
 # --- END TEARDOWN ---

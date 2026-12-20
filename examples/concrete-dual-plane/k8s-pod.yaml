@@ -1,0 +1,56 @@
+# Dual-plane Pod: La Roca (HTTP + Concrete SHM) with an in-memory /dev/shm.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: la-roca-dual-plane
+  labels:
+    app: la-roca-rules-engine
+spec:
+  containers:
+    - name: rules-engine
+      image: blockmaker/la-roca-rules-engine:latest
+      env:
+        - name: CONCRETE_SHM
+          value: /dev/shm/concrete.data
+        - name: CONCRETE_REQ_BLOCK
+          value: "62"
+        - name: CONCRETE_RESP_BLOCK
+          value: "63"
+        - name: RULES_SHM_PORT
+          value: "8082"
+      ports:
+        - name: http
+          containerPort: 8080
+        - name: shm-bell
+          containerPort: 8082
+          protocol: UDP
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: http
+        periodSeconds: 5
+      livenessProbe:
+        httpGet:
+          path: /live
+          port: http
+        periodSeconds: 10
+      resources:
+        requests:
+          memory: 2Mi
+          cpu: 100m
+        limits:
+          memory: 16Mi
+      volumeMounts:
+        - name: concrete-shm
+          mountPath: /dev/shm
+    # Example co-located client (replace with your service).
+    - name: shm-client
+      image: golang:latest
+      command: ["sh", "-c", "sleep 3; cd /src/examples/concrete-dual-plane && go run client.go -rule 'x=8,y=2\\nx>y'"]
+      volumeMounts:
+        - name: concrete-shm
+          mountPath: /dev/shm
+  volumes:
+    - name: concrete-shm
+      emptyDir:
+        medium: Memory       # tmpfs: the slab never touches disk
